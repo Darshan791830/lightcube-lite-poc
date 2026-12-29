@@ -1,0 +1,224 @@
+name: LightCube POC on ECS Fargate
+
+# Run from the Actions tab: pick an action, press "Run workflow".
+#   deploy     build image -> ECR, create/update the stack (first time ~15 min, RDS)
+#   run-demo   drop the lane scenario in S3, follow the leader log, print the report
+#   kill-task  crash one worker task mid-file (its lanes are taken over after the heartbeat timeout)
+#   stop-task  stop one worker task gracefully (it finishes current files, then releases its lanes)
+#   report     print the latest run's report again
+#   teardown   delete bucket contents, stack and ECR repo
+# AWS access is OIDC only (role from infra/bootstrap-oidc.yaml). No access keys anywhere.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [deploy, run-demo, kill-task, stop-task, report, teardown]
+        default: deploy
+      lanes_per_task:
+        description: "deploy: lane slots per task (N)"
+        default: "4"
+      max_tasks:
+        description: "deploy: max worker tasks (M)"
+        default: "5"
+      simulate_ms_per_row:
+        description: "deploy: artificial delay per row (0 = real speed)"
+        default: "5"
+      lanes:
+        description: "run-demo: file lanes as member/customer:files"
+        default: "MEMBER_IN/CUSTOMER_1:100,MEMBER_SG/CUSTOMER_2:50,MEMBER_AE/CUSTOMER_3:150"
+      rows:
+        description: "run-demo: rows per file"
+        default: "400"
+      api_pushes:
+        description: "run-demo: small API pushes (6 customers, 50 rows)"
+        default: "60"
+      bad_file:
+        description: "run-demo: add a file the worker rejects"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write   # OIDC token for AWS
+  contents: read
+
+concurrency:
+  group: lightcube-poc
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+  STACK_NAME: lightcube-poc
+  # inputs passed through env, not pasted into scripts
+  IN_LANES_PER_TASK: ${{ inputs.lanes_per_task }}
+  IN_MAX_TASKS: ${{ inputs.max_tasks }}
+  IN_SIMULATE_MS: ${{ inputs.simulate_ms_per_row }}
+  IN_LANES: ${{ inputs.lanes }}
+  IN_ROWS: ${{ inputs.rows }}
+  IN_API_PUSHES: ${{ inputs.api_pushes }}
+  IN_BAD_FILE: ${{ inputs.bad_file }}
+
+jobs:
+  poc:
+    name: ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/github-oidc-lightcube-poc-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: lightcube-poc-${{ inputs.action }}
+
+      - name: Stack outputs helper
+        run: |
+          cat > /tmp/out.sh <<'SH'
+          out() { aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+                    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" --output text 2>/dev/null; }
+          SH
+
+      # ---------------------------------------------------------------- deploy
+      - name: Build and push image
+        if: inputs.action == 'deploy'
+        id: image
+        run: |
+          REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          aws ecr describe-repositories --repository-names "$STACK_NAME" >/dev/null 2>&1 || \
+            aws ecr create-repository --repository-name "$STACK_NAME" --image-scanning-configuration scanOnPush=true >/dev/null
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+          IMAGE="$REGISTRY/$STACK_NAME:${GITHUB_SHA::8}-${GITHUB_RUN_NUMBER}"
+          docker build --platform linux/amd64 -t "$IMAGE" .
+          docker push --quiet "$IMAGE"
+          echo "uri=$IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy stack
+        if: inputs.action == 'deploy'
+        env:
+          IMAGE: ${{ steps.image.outputs.uri }}
+          VPC_ID: ${{ vars.VPC_ID }}
+          SUBNET_IDS: ${{ vars.SUBNET_IDS }}
+        run: |
+          if [ -z "$VPC_ID" ]; then
+            VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
+          fi
+          if [ -z "$SUBNET_IDS" ]; then
+            SUBNET_IDS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC_ID" Name=default-for-az,Values=true \
+                         --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          fi
+          echo "VPC=$VPC_ID Subnets=$SUBNET_IDS"
+          STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE)
+          if [ "$STATUS" = "ROLLBACK_COMPLETE" ]; then
+            echo "Earlier create failed; deleting the empty stack first."
+            aws cloudformation delete-stack --stack-name "$STACK_NAME"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+          fi
+          aws cloudformation deploy --stack-name "$STACK_NAME" \
+            --template-file infra/lightcube-poc.yaml --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+            --parameter-overrides VpcId="$VPC_ID" SubnetIds="$SUBNET_IDS" ImageUri="$IMAGE" \
+              LanesPerTask="$IN_LANES_PER_TASK" MaxTasks="$IN_MAX_TASKS" SimulateMsPerRow="$IN_SIMULATE_MS"
+          source /tmp/out.sh
+          {
+            echo "### LightCube POC deployed"
+            echo "- Bucket: \`$(out BucketName)\`"
+            echo "- Watch tasks: $(out ClusterConsoleUrl)"
+            echo "- Next: run this workflow with **run-demo**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Why did CloudFormation fail
+        if: failure() && inputs.action == 'deploy'
+        run: |
+          aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
+            --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" \
+            --output table || true
+
+      # ---------------------------------------------------------------- run-demo
+      - name: Drop the lane scenario in S3
+        if: inputs.action == 'run-demo'
+        run: |
+          source /tmp/out.sh
+          BUCKET=$(out BucketName)
+          EXTRA=""; [ "$IN_BAD_FILE" = "true" ] && EXTRA="--bad-file"
+          python3 -m app.main samples --out samples --lanes "$IN_LANES" --rows "$IN_ROWS" \
+            --api-pushes "$IN_API_PUSHES" $EXTRA
+          echo "START_MS=$(( $(date +%s) * 1000 ))" >> "$GITHUB_ENV"
+          aws s3 cp --recursive samples/ "s3://$BUCKET/" --only-show-errors
+          echo "Uploaded. Watch tasks scale: $(out ClusterConsoleUrl)"
+
+      - name: Follow the leader until the queue drains
+        if: inputs.action == 'run-demo'
+        run: |
+          source /tmp/out.sh
+          LOGS=$(out LogGroupName)
+          NEXT=$START_MS
+          for _ in $(seq 1 120); do            # up to ~40 min
+            sleep 20
+            aws logs filter-log-events --log-group-name "$LOGS" --log-stream-name-prefix worker \
+              --start-time "$NEXT" --filter-pattern '?leader ?released ?"took over" ?SIGTERM ?protection ?FAILED' \
+              --output json > /tmp/ev.json
+            jq -r '.events[] | "\(.logStreamName | split("/")[-1] | .[0:8])  \(.message)"' /tmp/ev.json
+            LAST=$(jq -r '[.events[].timestamp] | max // empty' /tmp/ev.json)
+            [ -n "$LAST" ] && NEXT=$((LAST + 1))
+            HIT=$(jq -r '[.events[] | select(.message | contains("queue drained"))][0] // empty | "\(.logStreamName) \(.timestamp)"' /tmp/ev.json)
+            [ -n "$HIT" ] && break
+          done
+          [ -z "$HIT" ] && { echo "Queue did not drain in time"; exit 1; }
+          sleep 10
+          read -r STREAM TS <<< "$HIT"
+          aws logs get-log-events --log-group-name "$LOGS" --log-stream-name "$STREAM" --start-time "$TS" \
+            --start-from-head --output json | jq -r '.events[].message' > /tmp/report.txt
+          cat /tmp/report.txt
+          { echo "### Lane run report"; echo '```'; cat /tmp/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------- kill-task / stop-task
+      - name: Crash or stop one worker task
+        if: inputs.action == 'kill-task' || inputs.action == 'stop-task'
+        env:
+          ACTION: ${{ inputs.action }}
+        run: |
+          source /tmp/out.sh
+          CLUSTER=$(out ClusterName); SERVICE=$(out ServiceName); BUCKET=$(out BucketName)
+          TASK=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status RUNNING \
+                 --query 'taskArns[-1]' --output text)
+          [ "$TASK" = "None" ] && { echo "No running worker task"; exit 1; }
+          ID=${TASK##*/}
+          if [ "$ACTION" = "kill-task" ]; then
+            # The task polls for this marker and exits hard mid-file, like a crash or OOM kill.
+            echo crash | aws s3 cp - "s3://$BUCKET/control/crash/$ID" --only-show-errors
+            MSG="Crashing task $ID. Its lanes are taken over after the heartbeat timeout (default 120 s); its current file is re-run."
+          else
+            aws ecs stop-task --cluster "$CLUSTER" --task "$TASK" --reason "POC graceful stop" >/dev/null
+            MSG="Stopping task $ID gracefully (SIGTERM): it finishes current files, releases its lanes, other tasks continue them."
+          fi
+          echo "$MSG"; echo "$MSG" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------- report
+      - name: Print report
+        if: inputs.action == 'report'
+        run: |
+          source /tmp/out.sh
+          CLUSTER=$(out ClusterName); LOGS=$(out LogGroupName)
+          TASK=$(aws ecs run-task --cluster "$CLUSTER" --launch-type FARGATE --task-definition "$(out WorkerTaskDef)" \
+            --network-configuration "awsvpcConfiguration={subnets=[$(out Subnets)],securityGroups=[$(out TaskSecurityGroup)],assignPublicIp=ENABLED}" \
+            --overrides '{"containerOverrides":[{"name":"worker","command":["report"]}]}' \
+            --query 'tasks[0].taskArn' --output text)
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK"
+          aws logs get-log-events --log-group-name "$LOGS" --log-stream-name "worker/worker/${TASK##*/}" \
+            --query 'events[].message' --output json | jq -r '.[]' | tee /tmp/report.txt
+          { echo "### Lane run report"; echo '```'; cat /tmp/report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------------------------------------------------------------- teardown
+      - name: Delete everything
+        if: inputs.action == 'teardown'
+        run: |
+          source /tmp/out.sh
+          BUCKET=$(out BucketName)
+          if [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ]; then aws s3 rm "s3://$BUCKET" --recursive --only-show-errors; fi
+          aws cloudformation delete-stack --stack-name "$STACK_NAME"
+          aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+          aws ecr delete-repository --repository-name "$STACK_NAME" --force >/dev/null 2>&1 || true
+          echo "### Deleted $STACK_NAME" >> "$GITHUB_STEP_SUMMARY"

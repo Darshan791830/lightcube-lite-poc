@@ -1,0 +1,7 @@
+data/
+samples/
+infra/
+scripts/
+*.md
+.git
+.github

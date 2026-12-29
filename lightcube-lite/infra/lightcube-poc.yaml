@@ -1,0 +1,257 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  LiteKube-style lane engine POC on ECS Fargate. One worker service; each task owns up to
+  LanesPerTask lanes and runs each lane's files in order. Tasks = ceil(active lanes / LanesPerTask),
+  min MinTasks, max MaxTasks. Lane claims, heartbeats and takeover live in MariaDB.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least 2 subnets in different AZs (RDS needs 2). Public subnets if AssignPublicIp=ENABLED.
+  AssignPublicIp:
+    Type: String
+    AllowedValues: [ENABLED, DISABLED]
+    Default: ENABLED
+    Description: ENABLED for public subnets (e.g. default VPC). DISABLED for private subnets with a NAT gateway or VPC endpoints.
+  ImageUri:
+    Type: String
+    Description: ECR image URI pushed by scripts/deploy.sh
+  CpuArchitecture:
+    Type: String
+    AllowedValues: [X86_64, ARM64]
+    Default: X86_64
+  LanesPerTask:
+    Type: Number
+    Default: 4
+    Description: Lane slots per task (production guess 10; 4 makes scaling visible in a small demo)
+  ApiReservedSlots:
+    Type: Number
+    Default: 1
+    Description: Slots per task kept for API lanes
+  MinTasks:
+    Type: Number
+    Default: 1
+  MaxTasks:
+    Type: Number
+    Default: 5
+  HeartbeatTimeout:
+    Type: Number
+    Default: 120
+    Description: Seconds without heartbeat before another task takes a lane over (design says 300; shorter for the demo)
+  SimulateMsPerRow:
+    Type: String
+    Default: "0"
+    Description: Artificial delay per row so small demo files run long enough to watch. 0 = real speed.
+  WorkerCpu:
+    Type: String
+    Default: "1024"
+  WorkerMemory:
+    Type: String
+    Default: "2048"
+
+Resources:
+  # ---------------- storage ----------------
+  FileBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-work-files
+            Prefix: work/
+            Status: Enabled
+            ExpirationInDays: 7
+
+  # ---------------- network ----------------
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: LightCube POC dispatcher and workers (outbound only)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 0.0.0.0/0}
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: LightCube POC MariaDB, reachable only from the tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 3306, ToPort: 3306, SourceSecurityGroupId: !Ref TaskSecurityGroup}
+
+  # ---------------- database (job / lane tables) ----------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: LightCube POC
+      SubnetIds: !Ref SubnetIds
+
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: mariadb
+      EngineVersion: "10.11"
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: "20"
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: lightcube
+      MasterUsername: lightcube
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 0
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+
+  # ---------------- ECS ----------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+      ClusterSettings:
+        - {Name: containerInsights, Value: enabled}
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /lightcube-poc/${AWS::StackName}
+      RetentionInDays: 7
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt Db.MasterUserSecret.SecretArn
+
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: lane-engine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # files: the leader moves inbox/ and api/ to work/, workers read work/
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt FileBucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub ${FileBucket.Arn}/*
+              # leader scales its own service
+              - Effect: Allow
+                Action: [ecs:DescribeServices, ecs:UpdateService]
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/${AWS::StackName}/workers
+              # each task turns scale-in protection on/off for itself
+              - Effect: Allow
+                Action: [ecs:UpdateTaskProtection, ecs:GetTaskProtection]
+                Resource: !Sub arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${AWS::StackName}/*
+
+  WorkerTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-worker
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref WorkerCpu
+      Memory: !Ref WorkerMemory
+      RuntimePlatform: {CpuArchitecture: !Ref CpuArchitecture, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerTaskRole.Arn
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Ref ImageUri
+          Essential: true
+          Command: [worker-service]
+          StopTimeout: 120     # SIGTERM -> finish current files (protected tasks are not stopped by scale-in/deploys)
+          Environment:
+            - {Name: DB_HOST, Value: !GetAtt Db.Endpoint.Address}
+            - {Name: DB_USER, Value: lightcube}
+            - {Name: DB_NAME, Value: lightcube}
+            - {Name: STORAGE, Value: s3}
+            - {Name: S3_BUCKET, Value: !Ref FileBucket}
+            - {Name: LAUNCHER, Value: ecs}
+            - {Name: ECS_CLUSTER, Value: !Ref AWS::StackName}
+            - {Name: ECS_WORKER_SERVICE, Value: workers}
+            - {Name: LANES_PER_TASK, Value: !Ref LanesPerTask}
+            - {Name: API_RESERVED_SLOTS, Value: !Ref ApiReservedSlots}
+            - {Name: MIN_TASKS, Value: !Ref MinTasks}
+            - {Name: MAX_TASKS, Value: !Ref MaxTasks}
+            - {Name: HEARTBEAT_SECONDS, Value: "30"}
+            - {Name: HEARTBEAT_TIMEOUT, Value: !Ref HeartbeatTimeout}
+            - {Name: SIMULATE_MS_PER_ROW, Value: !Ref SimulateMsPerRow}
+          Secrets:
+            - Name: DB_PASSWORD
+              ValueFrom: !Join ["", [!GetAtt Db.MasterUserSecret.SecretArn, ":password::"]]
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      Cluster: !Ref Cluster
+      ServiceName: workers
+      TaskDefinition: !Ref WorkerTaskDef
+      LaunchType: FARGATE
+      # DesiredCount left out on purpose: starts at 1, then the leader task sets it
+      # (CloudFormation updates do not reset it).
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100   # new tasks start while old ones finish their lanes
+        MaximumPercent: 200
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref TaskSecurityGroup]
+          AssignPublicIp: !Ref AssignPublicIp
+
+Outputs:
+  BucketName:
+    Value: !Ref FileBucket
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt WorkerService.Name
+  LogGroupName:
+    Value: !Ref LogGroup
+  WorkerTaskDef:
+    Value: !Ref WorkerTaskDef
+  Subnets:
+    Value: !Join [",", !Ref SubnetIds]
+  TaskSecurityGroup:
+    Value: !Ref TaskSecurityGroup
+  ClusterConsoleUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/ecs/v2/clusters/${Cluster}/tasks?region=${AWS::Region}

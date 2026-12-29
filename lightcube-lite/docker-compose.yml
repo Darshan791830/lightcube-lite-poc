@@ -1,0 +1,36 @@
+# Laptop demo: same code; extra 'tasks' are local processes instead of Fargate tasks.
+services:
+  db:
+    image: mariadb:10.11
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: lightcube
+      MARIADB_USER: lightcube
+      MARIADB_PASSWORD: lightcube
+    ports: ["3306:3306"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      retries: 30
+  worker:
+    # One worker service. This first process is "task 1"; when it is the leader it starts
+    # more worker processes as lanes grow (stand-ins for extra ECS tasks).
+    build: .
+    command: ["worker-service"]
+    depends_on:
+      db: {condition: service_healthy}
+    stop_grace_period: 2m
+    environment:
+      DB_HOST: db
+      STORAGE: local
+      LOCAL_ROOT: /data
+      LAUNCHER: local
+      LANES_PER_TASK: "4"
+      API_RESERVED_SLOTS: "1"
+      MIN_TASKS: "1"
+      MAX_TASKS: "5"
+      HEARTBEAT_SECONDS: "10"
+      HEARTBEAT_TIMEOUT: "60"
+      SIMULATE_MS_PER_ROW: "5"
+    volumes:
+      - ./data:/data
